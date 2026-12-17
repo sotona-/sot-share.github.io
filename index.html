@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Link Media Saver</title>
+  <link rel="manifest" href="/manifest.json" />
+  <style>
+    * { box-sizing: border-box; margin: 0; }
+    body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; padding: 16px; }
+    h1 { font-size: 1.3rem; margin-bottom: 12px; }
+    #url-bar { width: 100%; padding: 10px; border-radius: 6px; border: none; font-size: 1rem; }
+    .card { background: #16213e; border-radius: 10px; padding: 14px; margin-top: 14px; }
+    .card img, .card video { max-width: 100%; border-radius: 6px; margin: 6px 0; }
+    .card a.dl { display: inline-block; margin: 6px 4px; padding: 8px 14px; background: #0f3460; border-radius: 6px; color: #fff; text-decoration: none; font-size: .9rem; }
+    .status { color: #e94560; margin-top: 10px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Link Media Saver</h1>
+  <input id="url-bar" type="url" placeholder="Paste or share a link…" />
+
+  <div id="results"></div>
+  <p id="status" class="status"></p>
+
+  <script>
+    // --- Register service worker ---
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js');
+    }
+
+    // --- Handle shared URL from share_target ---
+    const params = new URLSearchParams(location.search);
+    const sharedUrl = params.get('url') || params.get('text') || '';
+    if (sharedUrl) {
+      document.getElementById('url-bar').value = sharedUrl;
+      parseAndShow(sharedUrl);
+    }
+
+    // --- Manual trigger ---
+    document.getElementById('url-bar').addEventListener('change', e => {
+      parseAndShow(e.target.value.trim());
+    });
+
+    async function parseAndShow(rawUrl) {
+      const results = document.getElementById('results');
+      const status  = document.getElementById('status');
+      results.innerHTML = '';
+      status.textContent = '';
+
+      if (!rawUrl) { status.textContent = 'No URL provided.'; return; }
+
+      const url = extractUrl(rawUrl);
+      const platform = detectPlatform(url);
+
+      if (!platform) {
+        status.textContent = 'Supported: Twitter/X, Facebook, Instagram.';
+        return;
+      }
+
+      status.textContent = `Fetching from ${platform}…`;
+
+      try {
+        let media;
+        if (platform === 'twitter')      media = await fetchTwitter(url);
+        else if (platform === 'instagram') media = await fetchInstagram(url);
+        else                               media = await fetchFacebook(url);
+
+        if (!media.length) { status.textContent = 'No media found (maybe login required).'; return; }
+
+        status.textContent = '';
+        media.forEach(m => {
+          const card = document.createElement('div');
+          card.className = 'card';
+          if (m.type === 'video') {
+            card.innerHTML = `<video src="${m.src}" controls></video><br/>
+              <a class="dl" href="${m.src}" download>⬇ Save Video</a>`;
+          } else {
+            card.innerHTML = `<img src="${m.src}" alt="media"/><br/>
+              <a class="dl" href="${m.src}" download>⬇ Save Image</a>`;
+          }
+          results.appendChild(card);
+        });
+      } catch (err) {
+        status.textContent = 'Could not parse: ' + err.message;
+      }
+    }
+
+    /* ---------- helpers ---------- */
+
+    function extractUrl(text) {
+      const m = text.match(/https?:\/\/\S+/);
+      return m ? m[0] : '';
+    }
+
+    function detectPlatform(url) {
+      if (/twitter\.com|x\.com/i.test(url))      return 'twitter';
+      if (/facebook\.com|fb\.com|fb\.watch/i.test(url)) return 'facebook';
+      if (/instagram\.com/i.test(url))             return 'instagram';
+      return null;
+    }
+
+    // Twitter / X – use the public oEmbed endpoint (no key needed)
+    async function fetchTwitter(url) {
+      const oembed = `https://publish.twitter.com/oembed?url=${encodeURIComponent(url)}&omit_script=1`;
+      const res = await fetch(oembed);
+      if (!res.ok) throw new Error('Twitter oEmbed failed');
+      const data = await res.json();
+
+      const media = [];
+      // video
+      const vidMatch = data.html?.match(/<iframe[^>]+src="([^"]+)"/);
+      if (vidMatch) {
+        media.push({ type: 'video', src: vidMatch[1] });
+        return media;
+      }
+      // images in HTML
+      const imgMatches = data.html?.match(/<img[^>]+src="([^"]+)"/g) || [];
+      imgMatches.forEach(tag => {
+        const src = tag.match(/src="([^"]+)"/)?.[1];
+        if (src) media.push({ type: 'image', src });
+      });
+      return media;
+    }
+
+    // Instagram – try the oEmbed (may be rate-limited without auth)
+    async function fetchInstagram(url) {
+      const oembed = `https://www.instagram.com/oembed?url=${encodeURIComponent(url)}`;
+      const res = await fetch(oembed);
+      if (!res.ok) throw new Error('Instagram oEmbed failed (auth may be required)');
+      const data = await res.json();
+      const media = [];
+      if (data.thumbnail_url) {
+        media.push({ type: data.media_type === 'video' ? 'video' : 'image', src: data.thumbnail_url });
+      }
+      return media;
+    }
+
+    // Facebook – no public oEmbed without an app token.
+    // Fall back to scraping the og:image / og:video meta tags via a CORS proxy.
+    async function fetchFacebook(url) {
+      // Use a free CORS proxy (swap for your own in production)
+      const proxied = `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`;
+      const res = await fetch(proxied);
+      if (!res.ok) throw new Error('Could not reach Facebook page');
+      const html = await res.text();
+
+      const meta = (name) => {
+        const m = html.match(new RegExp(`property="${name}"\\s+content="([^"]+)"`, 'i'));
+        return m ? m[1] : null;
+      };
+
+      const video = meta('og:video') || meta('og:video:secure_url');
+      const image = meta('og:image')  || meta('og:image:secure_url');
+
+      const media = [];
+      if (video) media.push({ type: 'video', src: video });
+      if (image) media.push({ type: 'image', src: image });
+      return media;
+    }
+  </script>
+</body>
+</html>
